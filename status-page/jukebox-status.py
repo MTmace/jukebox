@@ -29,11 +29,16 @@ Where each value comes from
 Runs as mtmace (systemd service jukebox-status). Log: journalctl -u jukebox-status -f
 Test by hand:  python3 /usr/local/bin/jukebox-status.py --print
 """
-VERSION = "1.6"   # bump on every change; the status page shows it
+VERSION = "1.8"   # bump on every change; the status page shows it
 # 1.5: the cabinet lights service is now jukebox-lights (was jukebox-bridge).
 # 1.6: the Lights box no longer shows "Favourites 1/2/3" (those keys were removed).
+# 1.7: light theme editor: Edit on each /themes card and "Edit lights settings"
+#      (/control/lights), per-strip and colour words on /themes, lights paths from
+#      CONFIG / SAVED in the installed jukebox-lights.py.
+# 1.8: Screens box shows each screen's own signal (from the Pi's HDMI ports) and
+#      warns when the jukebox is awake but a screen gets no signal.
 
-import configparser, html, json, os, re, shutil, socket, subprocess, sys, threading, time
+import configparser, glob, html, json, os, re, shutil, socket, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = "/home/mtmace"
@@ -48,6 +53,7 @@ def _either(new, old):
     return new if os.path.exists(new) or not os.path.exists(old) else old
 LIGHTS_INI = _either(FB + "/jukebox-lights.ini", FB + "/jukebox-bridge.ini")
 LIGHTS_SAVED = _either("/var/lib/jukebox-lights/lights.json", "/var/lib/jukebox-bridge/lights.json")
+LIGHTS_SERVICES = ("jukebox-lights", "jukebox-bridge")   # lights 2.0+ / before (renamed)
 BASS_SHOW = "/dev/shm/jukebox_bass.txt"
 BASS_SAVED = HOME + "/.config/jukebox-bass/level"
 CONFIG_TXT = "/boot/firmware/config.txt"
@@ -177,16 +183,42 @@ def sound():
     return d
 
 
+def lights_program():
+    """The installed lights script (jukebox-lights.py, or the older jukebox-bridge.py)."""
+    for unit in LIGHTS_SERVICES:
+        prog = program_path(unit)
+        if prog:
+            return prog
+    return ""
+
+
+def _lights_path(name, fallbacks):
+    m = re.search(rf"^{name}\s*=\s*[\"']([^\"']+)", read(lights_program()), re.M)
+    if m:
+        return m.group(1)
+    return next((p for p in fallbacks if os.path.exists(p)), fallbacks[0])
+
+
+def lights_ini():
+    """The lights settings file, from CONFIG = in the installed lights script."""
+    return _lights_path("CONFIG", [LIGHTS_INI])
+
+
+def lights_saved():
+    """Where the lights keep on/off, dim level and theme, from SAVED = in the installed script."""
+    return _lights_path("SAVED", [LIGHTS_SAVED])
+
+
 def lights():
     d = {"on": None, "brightness": None, "theme": None}
     try:
-        s = json.loads(read(LIGHTS_SAVED) or "{}")
+        s = json.loads(read(lights_saved()) or "{}")
         d.update(on=s.get("on"), brightness=s.get("brightness"), theme=s.get("theme"))
     except ValueError:
         pass
     cfg = configparser.ConfigParser(inline_comment_prefixes=("#",))
     try:
-        cfg.read_string(read(LIGHTS_INI))
+        cfg.read_string(read(lights_ini()))
     except configparser.Error:
         pass
     g = lambda sec, key: cfg.get(sec, key, fallback="")
@@ -223,7 +255,20 @@ def screens():
     xs = sh(["xset", "-q"])
     m = re.search(r"Monitor is (\w+)", xs)
     d["power"] = m.group(1) if m else "?"
+    # Each HDMI port as the Pi's graphics driver sees it (reading these files never
+    # wakes a screen). "signal" is On when the Pi is sending a picture to that port.
+    d["ports"] = {}
+    for p in sorted(glob.glob("/sys/class/drm/card*-HDMI-A-*")):
+        d["ports"]["HDMI-" + p.rsplit("-", 1)[1]] = {
+            "status": read(p + "/status").strip() or "?",
+            "signal": read(p + "/dpms").strip() or "?"}
     return d
+
+
+def screen_dark(sc, name):
+    """Awake, but the Pi sends this screen no picture."""
+    return (read(JUKEBOX_MODE).strip() not in ("sleep", "shutdown", "")
+            and sc["ports"].get(name, {}).get("signal") == "Off")
 
 
 def network():
@@ -487,7 +532,7 @@ def logs():
 
 
 def files():
-    return {FRUITBOX_INI: ini_lines(FRUITBOX_INI), LIGHTS_INI: ini_lines(LIGHTS_INI),
+    return {FRUITBOX_INI: ini_lines(FRUITBOX_INI), lights_ini(): ini_lines(lights_ini()),
             CONFIG_TXT: ini_lines(CONFIG_TXT), CMDLINE_TXT: [read(CMDLINE_TXT).strip()]}
 
 
@@ -527,6 +572,9 @@ def problems(s):
         p.append("The USB drive is nearly full: " + sy["disk"] + ".")
     if sc["power"] == "Off":
         p.append("Screens are asleep (any keypad press wakes them).")
+    for o in sc["outputs"]:
+        if screen_dark(sc, o["name"]):
+            p.append(f"{o['name']} gets no signal while the jukebox is awake.")
     for key, what in (("ping_router", "the WiFi router"), ("ping_music", "the music PC")):
         r = ne.get(key)
         if r and (r[1] >= 25 or (r[0] or 0) > 100):
@@ -628,7 +676,9 @@ def summary_rows(s):
         ]),
         ("Screens", [
             R("Skin", f.get("skin", "?")),
-        ] + [R(o["name"] + (" (main)" if o["primary"] else ""), f"{o['geometry']} {o['rotation']}")
+        ] + [R(o["name"] + (" (main)" if o["primary"] else ""),
+               f"{o['geometry']} {o['rotation']}, signal {sc['ports'].get(o['name'], {}).get('signal', '?')}",
+               "bad" if screen_dark(sc, o["name"]) else None)
              for o in sc["outputs"]] + [R("Screens power", sc["power"])]),
         ("Network", [
             R("Name", ne["hostname"]),
@@ -754,7 +804,7 @@ def states_page():
 # Plain words for the light patterns, used when the installed ini has no
 # description comments (older ini).
 PATTERN_TEXT = {
-    "white": "steady white", "candle": "warm candle flicker",
+    "white": "steady white", "solid": "one steady colour", "candle": "warm candle flicker",
     "fire": "flames rising along each strip, pulsing with the bass",
     "aurora": "northern-lights waves (green, teal, violet)",
     "rising": "flames start on the lower strip and climb into the ones above",
@@ -777,7 +827,8 @@ def read_themes():
         fire = candle fire aurora
     so this page always matches the lights that are installed."""
     themes, notes, block, in_themes, order = [], [], [], False, []
-    for raw in read(LIGHTS_INI).splitlines():
+    strips = {}                                 # lights 2.1: "white.subs = ocean ocean aurora"
+    for raw in read(lights_ini()).splitlines():
         ln = raw.strip()
         if ln.startswith("["):
             in_themes = ln.lower() == "[themes]"
@@ -787,6 +838,11 @@ def read_themes():
             continue
         if ln.startswith(("#", ";")):
             block.append(ln.lstrip("#; ").rstrip())
+            continue
+        sm = re.match(r"([\w-]+)\.([\w-]+)\s*=\s*(.*)", ln)
+        if sm:                                  # one strip's own patterns in a theme, not a theme
+            strips.setdefault(sm.group(1).lower(), []).append((sm.group(2), sm.group(3).split()))
+            block = []
             continue
         m = re.match(r"([\w-]+)\s*=\s*(.*)", ln)
         if not m:
@@ -822,7 +878,24 @@ def read_themes():
         themes.sort(key=lambda t: (t[4], t[1] == "coin", rank.get(t[1].lower(), 99)))
     else:
         themes = [t + (False,) for t in themes]
-    return themes, notes
+    return [t + (strips.get(t[1].lower(), []),) for t in themes], notes
+
+
+def pattern_words(word):
+    """'candle:blue' (lights 2.2: a pattern with its own colour) -> 'warm candle flicker in blue'."""
+    name, _, colour = word.partition(":")
+    text = PATTERN_TEXT.get(name, name)
+    return f"{text} in {colour}" if colour else text
+
+
+def pattern_html(word):
+    """A pattern word for the page; a colour given as RRGGBB gets a small swatch."""
+    e = html.escape
+    name, _, colour = word.partition(":")
+    sw = (f"<span style='display:inline-block;width:.8em;height:.8em;border-radius:2px;margin:0 3px;"
+          f"vertical-align:-1px;border:1px solid var(--line);background:#{colour}'></span>"
+          if re.fullmatch(r"[0-9a-fA-F]{6}", colour) else "")
+    return e(name) + (f":{sw}{e(colour)}" if colour else "")
 
 
 def themes_page():
@@ -835,16 +908,19 @@ def themes_page():
            "<title>Light themes</title><style>", CSS, STATES_CSS, "</style></head><body>",
            "<header><h1>LIGHT THEMES</h1><span><a href='/'>back to status</a> · now: "
            f"<b>{e(now or 'unknown')}</b> · jukebox state: <b>{e(read(JUKEBOX_MODE).strip() or 'unknown')}</b>"
-           "</span></header><main class=states>"]
+           "</span></header><main class=states>"
+           "<section class=wide><p class=more><a href='/control/lights?part=settings'>Edit lights settings</a> "
+           "<span class=normal>brightness per state, LEDs on each strip, which themes the theme key uses, colours</span></p></section>"]
     if not themes:
         out.append(f"<section class=wide><h2>No themes found</h2><p>Couldn't read the [themes] section of "
-                   f"{e(LIGHTS_INI)}.</p></section>")
+                   f"{e(lights_ini())}.</p></section>")
     shown_parked = False
-    for title, key, pats, looks, parked in themes:
+    for title, key, pats, looks, parked, strip_pats in themes:
         if parked and not shown_parked:
             shown_parked = True
             out.append("<section class=wide><h2>Parked themes</h2><p>Not in the theme key's list "
-                       "(the order line in " + e(os.path.basename(LIGHTS_INI)) + "), so the theme key skips them.</p></section>")
+                       f"(the order line in {e(os.path.basename(lights_ini()))}), so the theme key skips them. "
+                       "<a href='/control/lights?part=settings'>Change the list</a></p></section>")
         cur = key.lower() == now
         mode = read(JUKEBOX_MODE).strip()
         mode = {"starting": "startup"}.get(mode, mode)
@@ -852,7 +928,7 @@ def themes_page():
         if not looks:                           # older ini without the comments: describe the patterns
             lv = li.get("levels") or {}
             pct = lambda st: f", {lv[st]} %" if lv.get(st) else ""
-            word = lambda i: PATTERN_TEXT.get(pats[i], pats[i]) if i < len(pats) else ""
+            word = lambda i: pattern_words(pats[i]) if i < len(pats) else ""
             looks = [("startup", word(0) + " (idle look)"), ("idle", word(0) + pct("idle")),
                      ("active", word(1) + pct("playing")), ("attract", word(2) + pct("attract")),
                      ("sleep", (word(3) if len(pats) > 3 else word(0)) + pct("sleep")), ("shutdown", "off")]
@@ -860,10 +936,17 @@ def themes_page():
                 looks = [("any theme", "shown for a few seconds when a coin drops: " + word(0))]
         rows = "".join(f"<dt{mark(st)}>{e(st)}{' · now' if mark(st) else ''}</dt><dd>{e(tx)}</dd>"
                        for st, tx in looks)
+        if strip_pats:                          # strips with their own patterns in this theme
+            rows += "<dt>strips with their own patterns</dt>" + "".join(
+                f"<dd>{e(name)}: {' / '.join(pattern_html(x) for x in ps)}"
+                + (" (the rest as the theme)" if len(ps) < len(pats) else "") + "</dd>"
+                for name, ps in strip_pats)
         cls = " class=current" if cur else " class=parked" if parked else ""
         tag = " · NOW" if cur else " · not active" if parked else ""
+        edit = ("" if key == "coin" else
+                f"<p class=more><a href='/control/lights?theme={e(key)}'>Edit</a></p>")
         out.append(f"<section{cls}><h2>{e(title)}{tag}</h2>"
-                   f"<dl>{rows}</dl></section>")
+                   f"<dl>{rows}</dl>{edit}</section>")
     if notes:
         out.append("<section class=wide><h2>Good to know</h2><p>" + e(" ".join(notes)) + "</p></section>")
     out.append("</main></body></html>")
@@ -1078,6 +1161,9 @@ def control_page(msg="", confirm=None):
         out.append("<p>The installed state manager (jukebox-state) doesn't take requests from this "
                    "page yet: that needs jukebox-state 1.4 or later.</p>")
     out.append("<p><a href='/states'>status menu: what each state means</a></p></section>")
+    out.append("<section><h2>Lights</h2><p>Change each theme's patterns and colours, the brightness "
+               "per state, which themes the theme key steps through, and the colour list.</p>"
+               "<p><a class=btn href='/control/lights'>Edit light themes</a></p></section>")
     targets = control_targets()
     units = "".join(f"<option value='{'u' if user else 's'}:{e(unit)}'>{e(unit)}{' (user)' if user else ''}</option>"
                     for unit, user in targets)
@@ -1122,6 +1208,430 @@ def control_post(fields):
     return None, "Unknown button: nothing done."
 
 
+# ---------------------------------------------------------------- light theme editor
+# /control/lights: change the lights' settings file (CONFIG in the installed
+# jukebox-lights.py). The lights reload it by themselves within a second. Lines
+# are changed in place (comments kept), a .bak is kept, the new file is written
+# beside it and renamed over it in one go. Pattern and scene names come from
+# PATTERNS / SCENES in the installed lights script; colours from [colors].
+LIGHT_STATES = ("idle", "active", "attract", "sleep")   # word 1..4 of a theme line
+LEVEL_KEYS_HELP = {"idle": "no song, no key", "playing": "active", "selecting": "keys pressed",
+                   "coin": "coin flash", "attract": "attract mode", "sleep": "screens off"}
+_INI_LINE = re.compile(r"^(\s*)([^#;\s\[][^=]*?)\s*=\s*(.*?)\s*$")
+
+
+def light_words():
+    """(patterns, scenes) the installed lights script knows, in its own order."""
+    text = read(lights_program())
+    out = []
+    for name in ("PATTERNS", "SCENES"):
+        m = re.search(rf"^{name}\s*=\s*\{{(.*?)\}}", text, re.M | re.S)
+        out.append(re.findall(r"[\"'](\w+)[\"']\s*:", m.group(1)) if m else [])
+    return out[0], out[1]
+
+
+def ini_sections(text):
+    """{section: [(key, value)]} in file order (keys lower case, like the lights read them)."""
+    secs, cur = {}, None
+    for ln in text.splitlines():
+        t = ln.strip()
+        if t.startswith("["):
+            cur = t.strip("[]").strip().lower()
+            secs.setdefault(cur, [])
+            continue
+        m = _INI_LINE.match(ln)
+        if cur and m and not t.startswith(("#", ";")):
+            secs[cur].append((m.group(2).strip().lower(), m.group(3)))
+    return secs
+
+
+def ini_edit(text, section, key, value, after=None):
+    """Set key = value in [section], keeping everything else. value None deletes the line.
+    A new key goes right after the line `after` (if given and found), else at the end of
+    the section (before its trailing comments and blank lines)."""
+    lines = text.split("\n")
+    cur, start, end, after_at = None, None, None, None
+    for i, ln in enumerate(lines):
+        t = ln.strip()
+        if t.startswith("["):
+            if cur == section:
+                end = i
+                break
+            cur = t.strip("[]").strip().lower()
+            if cur == section:
+                start = i
+            continue
+        if cur != section or t.startswith(("#", ";")):
+            continue
+        m = _INI_LINE.match(ln)
+        if m and m.group(2).strip().lower() == key:
+            if value is None:
+                del lines[i]
+            else:
+                lines[i] = f"{m.group(1)}{m.group(2).strip()} = {value}"
+            return "\n".join(lines)
+        if m and after and m.group(2).strip().lower() == after:
+            after_at = i
+    if value is None:
+        return text
+    if start is None:
+        return text.rstrip("\n") + f"\n\n[{section}]\n{key} = {value}\n"
+    if after_at is not None:
+        at = after_at + 1
+    else:
+        at = end if end is not None else len(lines)
+        while at - 1 > start and (not lines[at - 1].strip() or lines[at - 1].strip().startswith(("#", ";"))):
+            at -= 1
+    lines.insert(at, f"{key} = {value}")
+    return "\n".join(lines)
+
+
+def save_lights_ini(new, loaded_mtime):
+    """Check and write the new settings. Returns '' when saved, else why not."""
+    path = lights_ini()
+    try:
+        st = os.stat(path)
+        old = open(path, encoding="utf-8").read()
+    except OSError as ex:
+        return f"Couldn't read {path}: {ex}"
+    if loaded_mtime and abs(st.st_mtime - float(loaded_mtime)) > 0.001:
+        return "The settings file changed since this page was opened (edited somewhere else?). Nothing saved: reload and try again."
+    if new == old:
+        return "Nothing changed."
+    try:
+        configparser.ConfigParser().read_string(new)
+    except configparser.Error as ex:
+        return f"Nothing saved: the result wouldn't read as a settings file ({ex})."
+    try:
+        with open(path + ".bak", "w", encoding="utf-8") as f:
+            f.write(old)
+        tmp = path + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(new)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, path)
+    except OSError as ex:
+        return f"Couldn't save {path}: {ex}"
+    log("lights editor: saved", path)
+    return ""
+
+
+def _colour_of(word):
+    return word.partition(":")[2].strip().lower().lstrip("#")
+
+
+def _pick(name, options, chosen):
+    e = html.escape
+    return (f"<select name='{e(name)}'>" + "".join(
+        f"<option value='{e(v)}'{' selected' if v == chosen else ''}>{e(label)}</option>" for v, label in options)
+        + "</select>")
+
+
+def _word_cells(prefix, word, pat_opts, colours):
+    """Pattern dropdown + colour dropdown + colour picker for one theme word."""
+    pat = word.partition(":")[0]
+    col = _colour_of(word)
+    is_hex = bool(re.fullmatch(r"[0-9a-f]{6}", col))
+    named = col if col in colours else ""
+    if pat and pat not in [v for v, _ in pat_opts]:
+        pat_opts = pat_opts + [(pat, pat + " (unknown)")]
+    col_opts = ([("", "its own colours")] + [(n, n) for n in colours]
+                + [("custom", "picker colour →")])
+    chosen = "custom" if is_hex and not named else named
+    picker = "#" + (col if is_hex else colours.get(named, "ff5000"))
+    return (_pick(prefix + ".pat", pat_opts, pat) + _pick(prefix + ".col", col_opts, chosen)
+            + f"<input type=color name='{html.escape(prefix)}.hex' value='{html.escape(picker)}'>")
+
+
+def led_limits():
+    """{device dev_name: num_leds} from the dtoverlay=ws2812-pio lines in config.txt."""
+    out = {}
+    for ln in ini_lines(CONFIG_TXT):
+        if "ws2812" in ln and not ln.lstrip().startswith("#"):
+            d = re.search(r"dev_name=([\w-]+)", ln)
+            n = re.search(r"num_leds=(\d+)", ln)
+            if d and n:
+                out[d.group(1)] = int(n.group(1))
+    return out
+
+
+def strip_sections(secs):
+    """[(strip name, device, leds)] for every [strip X] section."""
+    out = []
+    for sec, items in secs.items():
+        if sec.startswith("strip "):
+            d = dict(items)
+            out.append((sec[6:].strip(), d.get("device", "").strip(), d.get("leds", "").strip()))
+    return out
+
+
+def lights_editor_page(theme="", msg="", part=""):
+    e = html.escape
+    path = lights_ini()
+    text = read(path)
+    secs = ini_sections(text)
+    pats, scenes = light_words()
+    colours = {k: v.strip().lower().lstrip("#") for k, v in secs.get("colors", [])}
+    themes = [(k, v) for k, v in secs.get("themes", []) if "." not in k and k not in ("order", "favorites", "coin")]
+    strip_lines = {k: v for k, v in secs.get("themes", []) if "." in k}
+    order = dict(secs.get("themes", [])).get("order", "").lower().split()
+    strips = dict(secs.get("leds", [])).get("strips", "").lower().split()
+    try:
+        mtime = f"{os.stat(path).st_mtime:.6f}"
+    except OSError:
+        mtime = ""
+    names = [k for k, _ in themes]
+    theme = theme if theme in names else (order[0] if order and order[0] in names else (names[0] if names else ""))
+    out = ["<!doctype html><html lang=en><head><meta charset=utf-8>",
+           "<meta name=viewport content='width=device-width,initial-scale=1'>",
+           "<title>Light themes editor</title><style>", CSS, CONTROL_CSS, EDITOR_CSS, "</style></head><body>",
+           f"<header><h1>{'LIGHTS SETTINGS' if part == 'settings' else 'LIGHT THEMES'} · EDIT</h1><span>"
+           "<a href='/themes'>back to light themes</a> · <a href='/control'>control</a></span></header><main>"]
+    if msg:
+        out.append(f"<section class=msg><p>{e(msg)}</p></section>")
+    if not themes or not pats:
+        out.append(f"<section class=wide><h2>Can't edit</h2><p>Couldn't read the themes in {e(path)} "
+                   "or the patterns in the installed lights script (needs jukebox-lights 2.3 or later).</p></section>")
+        out.append("</main></body></html>")
+        return "".join(out)
+    if part == "settings":
+        out.append(_settings_form(secs, names, order, colours, mtime, path))
+        out.append("</main></body></html>")
+        return "".join(out)
+    # pick a theme
+    out.append("<section class=wide><h2>Theme</h2><form method=get action=/control/lights>"
+               + _pick("theme", [(k, k.capitalize() + ("" if k in order else " (parked)")) for k in names], theme)
+               + " <button>Show</button></form>"
+               f"<p class=normal>Saving changes {e(path)} (the old one is kept as {e(os.path.basename(path))}.bak). "
+               "The lights pick it up within a second or two.</p></section>")
+    words = dict(themes)[theme].split()
+    pat_all = [(p, p) for p in pats] + [(s, s + " (scene)") for s in scenes]
+    out.append(f"<section class=wide><h2>{e(theme.capitalize())}</h2>"
+               "<form method=post action=/control/lights>"
+               f"<input type=hidden name=kind value=theme><input type=hidden name=theme value='{e(theme)}'>"
+               f"<input type=hidden name=mtime value='{e(mtime)}'><div class=cols>")
+    out.append("<div><h3>All strips</h3><table>")
+    for i, st in enumerate(LIGHT_STATES):
+        w = words[i] if i < len(words) else ""
+        opts = pat_all if st != "sleep" else [("", "same as idle, dimmer")] + pat_all
+        out.append(f"<tr><td>{st}</td><td>{_word_cells(f'all.{st}', w, opts, colours)}</td></tr>")
+    out.append("</table></div>")
+    for strip in strips:
+        sw = strip_lines.get(f"{theme}.{strip}", "").split()
+        out.append(f"<div><h3>{e(strip)} strip only</h3><table>")
+        for i, st in enumerate(LIGHT_STATES):
+            w = sw[i] if i < len(sw) else ""
+            opts = [("", "same as all strips")] + [(p, p) for p in pats]
+            out.append(f"<tr><td>{st}</td><td>{_word_cells(f'{strip}.{st}', w, opts, colours)}</td></tr>")
+        out.append("</table></div>")
+    out.append("</div><p class=normal>Scenes (the strips play off each other) can only be set for all strips. "
+               "\"Its own colours\" keeps the pattern's colours; a colour keeps the movement in that one colour.</p>"
+               "<button class=big>Save this theme</button></form></section>")
+    out.append("<section class=wide><p><a class=btn href='/control/lights?part=settings'>Edit lights settings "
+               "(brightness, LED counts, theme list, colours)</a></p></section>")
+    out.append("</main></body></html>")
+    return "".join(out)
+
+
+def _settings_form(secs, names, order, colours, mtime, path):
+    e = html.escape
+    out = []
+    levels = secs.get("levels", [])
+    out.append("<section class=wide><h2>Lights settings</h2><form method=post action=/control/lights>"
+               "<input type=hidden name=kind value=common><input type=hidden name=part value=settings>"
+               f"<input type=hidden name=mtime value='{e(mtime)}'><div class=cols>")
+    out.append("<div><h3>Brightness per state (%)</h3><table>")
+    for k, v in levels:
+        out.append(f"<tr><td>{e(k)}<div class=normal>{e(LEVEL_KEYS_HELP.get(k, ''))}</div></td>"
+                   f"<td><input type=number min=0 max=100 name='level.{e(k)}' value='{e(v.strip())}'></td></tr>")
+    out.append("</table></div><div><h3>Theme key steps through</h3><table>")
+    for k in names:
+        out.append(f"<tr><td>{e(k.capitalize())}</td><td><label><input type=checkbox name='active.{e(k)}'"
+                   f"{' checked' if k in order else ''}> in the list</label></td></tr>")
+    out.append("</table><p class=normal>Unticked themes are parked: kept, but the theme key skips them.</p></div>")
+    out.append("<div><h3>Colours</h3><table>")
+    for k, v in colours.items():
+        out.append(f"<tr><td>{e(k)}</td><td><input type=color name='color.{e(k)}' value='#{e(v)}'></td></tr>")
+    out.append("<tr><td><input name=newcolor size=10 placeholder='new name'></td>"
+               "<td><input type=color name=newhex value='#ff5000'></td></tr>")
+    out.append("</table></div>")
+    limits = led_limits()
+    out.append("<div><h3>LEDs on each strip</h3><table>")
+    for name, dev, leds in strip_sections(secs):
+        out.append(f"<tr><td>{e(name)}<div class=normal>{e(dev)}</div></td><td><input type=number min=0 max=2000 "
+                   f"name='leds.{e(name)}' value='{e(leds)}'></td></tr>")
+    lim = ", ".join(f"{k}: {v}" for k, v in limits.items()) or "not found in config.txt"
+    out.append(f"</table><p class=normal>Strips on one pin may add up to at most that pin's num_leds in "
+               f"config.txt ({e(lim)}). More needs a config.txt change and a reboot, so it's refused here.</p></div>")
+    out.append(f"</div><p class=normal>Saving changes {e(path)} (old one kept as .bak); the lights pick it up "
+               "within a second or two.</p><button class=big>Save</button></form></section>")
+    return "".join(out)
+
+
+EDITOR_CSS = """
+.cols{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}
+h3{margin:6px 0;font-size:14px;color:var(--text)}
+input[type=color]{width:42px;height:32px;padding:0;border:1px solid var(--line);border-radius:6px;background:none;vertical-align:middle}
+input[type=number],input[name=newcolor]{font:inherit;color:var(--text);background:#241a16;border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:5em}
+input[name=newcolor]{width:8em}
+"""
+
+
+LEVEL_OF_STATE = {"idle": "idle", "startup": "idle", "active": "playing", "attract": "attract", "sleep": "sleep"}
+
+
+def refresh_theme_comments(text, theme=None, old_words=None, new_words=None):
+    """Keep the description comments above each theme line (what /themes shows) true:
+    the "NN %" on each state comes from [levels]; for an edited theme, a state whose
+    pattern changed gets new words. Returns the new text."""
+    levels = dict(ini_sections(text).get("levels", []))
+    lines = text.split("\n")
+    in_themes, block = False, []
+    for i, ln in enumerate(lines):
+        t = ln.strip()
+        if t.startswith("["):
+            in_themes, block = t.lower() == "[themes]", []
+            continue
+        if not in_themes:
+            continue
+        if t.startswith("#"):
+            if re.match(r"#\s*Brightness:", t):     # "# Brightness: idle 20 %, active 100 %, ..."
+                lines[i] = re.sub(r"\b(idle|active|attract|sleep) \d{1,3} ?%",
+                                  lambda mm: f"{mm.group(1)} {levels.get(LEVEL_OF_STATE[mm.group(1)], '?').strip()} %",
+                                  ln)
+            block.append(i)
+            continue
+        m = _INI_LINE.match(ln)
+        key = m.group(2).strip().lower() if m else ""
+        if not m or "." in key:
+            block = [] if not m else block
+            continue
+        for j in block:
+            c = re.match(r"^(#\s+)(startup|idle|active|attract|sleep)(:\s*)(.*)$", lines[j])
+            if not c:
+                continue
+            st, desc = c.group(2), c.group(4)
+            if key == theme and new_words is not None:
+                pos = {"startup": 0, "idle": 0, "active": 1, "attract": 2, "sleep": 3}[st]
+                ow = old_words[pos] if pos < len(old_words) else (old_words[0] if old_words else "")
+                nw = new_words[pos] if pos < len(new_words) else (new_words[0] if new_words else "")
+                if ow != nw:
+                    desc = pattern_words(nw) + (" (idle look)" if st == "startup" else "")
+                    if st != "startup" and LEVEL_OF_STATE.get(st) in levels:
+                        desc += ", 0 %"            # filled in just below
+            lv = levels.get(LEVEL_OF_STATE.get(st, ""), "").strip()
+            if lv and st != "startup":
+                desc = re.sub(r"\b\d{1,3} ?%", f"{lv} %", desc, count=1)
+            lines[j] = c.group(1) + st + c.group(3) + desc
+        block = []
+    return "\n".join(lines)
+
+
+def _word_from(fields, prefix, allowed, colours):
+    """('candle:blue' or '' , error)."""
+    pat = fields.get(prefix + ".pat", "")
+    if not pat:
+        return "", ""
+    if pat not in allowed:
+        return "", f"unknown pattern {pat!r}"
+    col = fields.get(prefix + ".col", "")
+    if col == "custom":
+        col = fields.get(prefix + ".hex", "").lower().lstrip("#")
+        if not re.fullmatch(r"[0-9a-f]{6}", col):
+            return "", "bad colour"
+    elif col and col not in colours:
+        return "", f"unknown colour {col!r}"
+    return pat + (":" + col if col else ""), ""
+
+
+def lights_editor_post(fields):
+    """Returns the message for the page after a save."""
+    text = read(lights_ini())
+    secs = ini_sections(text)
+    pats, scenes = light_words()
+    if not pats:
+        return "Couldn't read the patterns in the installed lights script: nothing saved."
+    colours = {k: v for k, v in secs.get("colors", [])}
+    theme_lines = dict(secs.get("themes", []))
+    theme = fields.get("theme", "")
+    if fields.get("kind") == "theme":
+        if theme not in theme_lines or "." in theme or theme in ("order", "favorites", "coin"):
+            return "Unknown theme: nothing saved."
+        words = []
+        for st in LIGHT_STATES:
+            w, err = _word_from(fields, f"all.{st}", set(pats) | set(scenes), colours)
+            if err:
+                return f"{st}: {err}. Nothing saved."
+            if not w:
+                if st != "sleep":
+                    return f"{st}: pick a pattern. Nothing saved."
+                break
+            words.append(w)
+        new = ini_edit(text, "themes", theme, " ".join(words))
+        new = refresh_theme_comments(new, theme, theme_lines[theme].split(), words)
+        last = theme
+        for strip in dict(secs.get("leds", [])).get("strips", "").lower().split():
+            sw = []
+            for i, st in enumerate(LIGHT_STATES):
+                w, err = _word_from(fields, f"{strip}.{st}", set(pats), colours)
+                if err:
+                    return f"{strip} {st}: {err}. Nothing saved."
+                sw.append(w)
+            while sw and not sw[-1]:
+                sw.pop()
+            # a gap before a strip's own word: write the theme's word there (a line is positional)
+            sw = [w or (words[i] if i < len(words) else words[0]) for i, w in enumerate(sw)]
+            key = f"{theme}.{strip}"
+            new = ini_edit(new, "themes", key, " ".join(sw) if sw else None, after=last)
+            if sw:
+                last = key
+        err = save_lights_ini(new, fields.get("mtime"))
+        return err or f"Saved the {theme.capitalize()} theme."
+    if fields.get("kind") == "common":
+        new = text
+        for k, _ in secs.get("levels", []):
+            v = fields.get(f"level.{k}", "").strip()
+            if not re.fullmatch(r"\d{1,3}", v) or int(v) > 100:
+                return f"Brightness for {k} must be 0 to 100. Nothing saved."
+            new = ini_edit(new, "levels", k, v)
+        names = [k for k, _ in secs.get("themes", []) if "." not in k and k not in ("order", "favorites", "coin")]
+        old_order = theme_lines.get("order", "").lower().split()
+        ticked = [k for k in names if fields.get(f"active.{k}")]
+        if not ticked:
+            return "Keep at least one theme in the theme key's list. Nothing saved."
+        order = [k for k in old_order if k in ticked] + [k for k in ticked if k not in old_order]
+        new = ini_edit(new, "themes", "order", " ".join(order))
+        for k in colours:
+            v = fields.get(f"color.{k}", "").lower().lstrip("#")
+            if re.fullmatch(r"[0-9a-f]{6}", v):
+                new = ini_edit(new, "colors", k, v)
+        nn = fields.get("newcolor", "").strip().lower()
+        if nn:
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,19}", nn):
+                return "A new colour name is letters (and digits), no spaces. Nothing saved."
+            v = fields.get("newhex", "").lower().lstrip("#")
+            if not re.fullmatch(r"[0-9a-f]{6}", v):
+                return "Bad colour for the new name. Nothing saved."
+            new = ini_edit(new, "colors", nn, v)
+        new = refresh_theme_comments(new)
+        limits, totals = led_limits(), {}
+        for name, dev, _ in strip_sections(secs):
+            v = fields.get(f"leds.{name}", "").strip()
+            if not re.fullmatch(r"\d{1,4}", v):
+                return f"LEDs on the {name} strip must be a whole number. Nothing saved."
+            dn = os.path.basename(dev)
+            totals[dn] = totals.get(dn, 0) + int(v)
+            new = ini_edit(new, "strip " + name, "leds", v)
+        for dn, total in totals.items():
+            if dn in limits and total > limits[dn]:
+                return (f"The strips on {dn} add up to {total} LEDs, but config.txt sets num_leds={limits[dn]} "
+                        "for that pin. Nothing saved (a bigger number needs a config.txt change and a reboot).")
+        err = save_lights_ini(new, fields.get("mtime"))
+        return err or "Saved."
+    return "Unknown form: nothing saved."
+
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -1132,10 +1642,13 @@ class Handler(BaseHTTPRequestHandler):
                 body, ctype = themes_page().encode(), "text/html; charset=utf-8"
             elif path == "/states":
                 body, ctype = states_page().encode(), "text/html; charset=utf-8"
-            elif path == "/control":
+            elif path in ("/control", "/control/lights"):
                 from urllib.parse import parse_qs, urlsplit
-                msg = parse_qs(urlsplit(self.path).query).get("msg", [""])[0][:500]
-                body, ctype = control_page(msg).encode(), "text/html; charset=utf-8"
+                q = parse_qs(urlsplit(self.path).query)
+                msg = q.get("msg", [""])[0][:500]
+                body = (control_page(msg) if path == "/control"
+                        else lights_editor_page(q.get("theme", [""])[0], msg, q.get("part", [""])[0])).encode()
+                ctype = "text/html; charset=utf-8"
             elif path == "/api/status":
                 body, ctype = json.dumps(collect(), indent=1, default=str).encode(), "application/json"
             elif path == "/api/summary":
@@ -1152,13 +1665,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         from urllib.parse import parse_qs
-        if self.path.split("?")[0] != "/control":
+        path = self.path.split("?")[0]
+        if path not in ("/control", "/control/lights"):
             self.send_error(404)
             return
+        back = "/control"
         try:
-            n = min(int(self.headers.get("Content-Length") or 0), 4096)
+            n = min(int(self.headers.get("Content-Length") or 0), 65536)
             fields = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode("utf-8", "replace")).items()}
-            page_html, msg = control_post(fields)
+            if path == "/control/lights":
+                from urllib.parse import quote
+                back = ("/control/lights?part=settings" if fields.get("part") == "settings"
+                        else "/control/lights?theme=" + quote(fields.get("theme", "")))
+                page_html, msg = None, lights_editor_post(fields)
+            else:
+                page_html, msg = control_post(fields)
         except Exception as ex:                       # never take the page down
             log("control error:", repr(ex))
             page_html, msg = None, f"Error: {ex!r}"
@@ -1167,7 +1688,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         from urllib.parse import quote
         self.send_response(303)
-        self.send_header("Location", "/control?msg=" + quote(msg))
+        self.send_header("Location", back + ("&" if "?" in back else "?") + "msg=" + quote(msg))
         self.send_header("Content-Length", "0")
         self.end_headers()
 

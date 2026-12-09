@@ -13,7 +13,14 @@ it to `/dev/shm/jukebox_mode`:
 | shutdown | F20 Reboot, F21 Rebuild Playlist or F22 Shut Down pressed twice |
 
 In sleep, any key or knob PRESS (or a coin) wakes it into active and does nothing
-else; knob TURNS are ignored.
+else; knob TURNS are ignored. The one exception is the attract key (`'`): since 1.8
+it wakes the jukebox and turns attract mode on, so it stays awake. Before 1.8 that
+press only woke it, attract never started, and it went back to sleep 11 minutes later.
+
+1.8 also fixes a 1.6 mistake: the status page file's setting was given the same name
+as the skin state file's (`FRUITBOX_FILE`), so 1.6 never saw songs or attract mode and
+slept 10 minutes after the last key press. The status box file is now `STATUS_BOX_FILE`,
+and the self test checks both paths.
 
 ## Everything else only follows the state
 
@@ -26,6 +33,18 @@ Nothing else decides idle, active, attract or sleep on its own any more:
 | Keypad Teensy | "S" / "A" sent by jukebox-state on sleep / wake | the waking press isn't used as a digit |
 
 Service keys and Pause need two presses within 5 s.
+
+## Nightly playlist reboot (1.7)
+
+Fruitbox only reads its song folders when it starts. When the playlists changed
+during the day, the 3:30 cron job (`update-jukebox.sh --nightly`) writes
+`nightly-reboot` to `/dev/shm/jukebox_request`. The state manager reboots the Pi
+only if the jukebox is asleep or idle (otherwise it logs "skipped" and the next
+night tries again). Before rebooting it leaves `/home/mtmace/fruitbox/.start-asleep`;
+at start-up it deletes that note and goes straight to sleep as soon as Fruitbox is
+up, so the cabinet doesn't light up for 10 minutes in the middle of the night. A
+normal reboot or power cut starts awake as before. `nightly-reboot` is not a
+button on the Control page.
 
 ## Playlist keys (pad keys 1, 2, 3)
 
@@ -111,3 +130,15 @@ Remove it:
     tail -f /home/mtmace/fruitbox/jukebox-state.log
 
 Self test without the Pi: `python3 jukebox-state.py --selftest`
+
+## Screen log (1.9)
+
+About 4 seconds after every sleep and wake, the log gets one line per HDMI port
+as the Pi sees it, and each wake logs how long it was asleep:
+
+    was asleep 28.2 hours
+    screens after wake: HDMI-1: connected, signal On, enabled, X power On
+
+The Pi can only see what it sends. "signal On" on a dark screen means the
+monitor itself didn't wake. (The Samsung ultrawide stayed dark after days
+asleep until its System > Source Detection was set to Manual.)
