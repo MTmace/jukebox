@@ -130,3 +130,33 @@ a bookmark or a page refresh never presses one. The installer adds
 /etc/sudoers.d/jukebox-status so the page may start / stop / restart only the
 jukebox services installed at that time; run the installer again after adding a
 new service.
+
+## Light themes editor (1.7)
+
+On http://jukebox.local/themes each theme card has an **Edit** button, and the
+top has **Edit lights settings**.
+
+- **Edit (one theme):** for each state (idle, active, attract, sleep) pick the
+  pattern and a colour (its own colours, a name from [colors], or the colour
+  picker), for all strips and, if wanted, for one strip only (`theme.strip` lines).
+- **Edit lights settings:** brightness per state ([levels]), LEDs on each strip
+  (`leds` in each [strip ...]; the strips on one pin may not add up to more than
+  that pin's `num_leds` in /boot/firmware/config.txt, which is read and shown),
+  which themes the theme key steps through (`order`), and the colour list.
+
+It edits the lights settings file named by `CONFIG` in the installed
+jukebox-lights.py (needs lights 2.3+), changing only those lines and keeping the
+comments; the description comments above each theme (what /themes shows) are
+updated to match: a changed pattern gets new words, and the "NN %" follows
+[levels]. The old file is kept as `.bak`, the new one is written beside it and
+renamed over it in one go, and the lights pick it up within a second or two.
+Pattern and scene names come from `PATTERNS` / `SCENES` in the installed lights
+script. If the file was changed elsewhere since the page was opened, nothing is
+saved. Pins, chain order and direction stay read-only.
+
+## Screen signal (1.8)
+
+The Screens box shows "signal On/Off" for each HDMI port, read from
+`/sys/class/drm/card*-HDMI-A-*/dpms` (reading it never wakes a screen). If the
+jukebox is awake but a screen gets no signal, that line is marked and a warning
+appears at the top.
